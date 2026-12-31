@@ -1728,10 +1728,10 @@ struct ItemGrid: View {
                 live = selectedCategory == nil ? session.allLive : session.allLive.filter { $0.categoryID == selectedCategory?.categoryID }
                 if forceNetwork || live.isEmpty { live = try await APIClient.shared.liveStreams(baseURL: session.baseURL, username: session.username, password: session.password, categoryID: selectedCategory?.categoryID) }
             case .movies:
-                vod = selectedCategory == nil ? session.allMovies : session.allMovies.filter { $0.categoryID == selectedCategory?.categoryID }
+                vod = selectedCategory == nil ? session.allMovies : session.allMovies.filter { $0.matchesCategory(selectedCategory?.categoryID) }
                 if forceNetwork || vod.isEmpty { vod = try await APIClient.shared.vodStreams(baseURL: session.baseURL, username: session.username, password: session.password, categoryID: selectedCategory?.categoryID) }
             case .series:
-                series = selectedCategory == nil ? session.allSeries : session.allSeries.filter { $0.categoryID == selectedCategory?.categoryID }
+                series = selectedCategory == nil ? session.allSeries : session.allSeries.filter { $0.matchesCategory(selectedCategory?.categoryID) }
                 if forceNetwork || series.isEmpty { series = try await APIClient.shared.series(baseURL: session.baseURL, username: session.username, password: session.password, categoryID: selectedCategory?.categoryID) }
             }
         } catch { self.error = error.localizedDescription }
@@ -4827,7 +4827,7 @@ private struct RebornCatalogView: View {
         let source: [VODStream]
         switch catalogFilter {
         case .category:
-            source = session.allMovies.filter { selectedCategory == nil || $0.categoryID == selectedCategory }
+            source = session.allMovies.filter { $0.matchesCategory(selectedCategory) }
         case .favorites:
             let ids = Set(session.accountFavorites.filter { $0.kind == ContentType.movies.rawValue }.map(\.streamID))
             source = session.allMovies.filter { ids.contains($0.streamID) }
@@ -4843,7 +4843,7 @@ private struct RebornCatalogView: View {
         let source: [SeriesItem]
         switch catalogFilter {
         case .category:
-            source = session.allSeries.filter { selectedCategory == nil || $0.categoryID == selectedCategory }
+            source = session.allSeries.filter { $0.matchesCategory(selectedCategory) }
         case .favorites:
             let ids = Set(session.accountFavorites.filter { $0.kind == ContentType.series.rawValue }.map(\.streamID))
             source = session.allSeries.filter { ids.contains($0.seriesID) }
@@ -4882,7 +4882,15 @@ private struct RebornCatalogView: View {
                     header
                     categorySelector
                     catalogQuickFilters
-                    if type == .live { liveWall } else { posterWall }
+                    if type != .live, let error = session.errorMessage {
+                        Text(error).foregroundStyle(.orange).padding(.horizontal, 16)
+                    }
+                    if type == .live { liveWall }
+                    else if (type == .movies ? movies.isEmpty : series.isEmpty) && !session.isRefreshing {
+                        if session.errorMessage == nil {
+                            Text("Nessun titolo in questa vista.").foregroundStyle(rebornMuted).padding(.horizontal, 16)
+                        }
+                    } else { posterWall }
                 }.padding(.bottom, 110)
             }
         }
@@ -4890,12 +4898,18 @@ private struct RebornCatalogView: View {
         .sheet(isPresented: $showSearch) { NavigationStack { RebornSearchView(initialType: type) } }
         .sheet(isPresented: $showCategories) { categorySheet }
         .onAppear { selectFirstCategoryIfNeeded() }
+        .task(id: type) {
+            if (type == .movies && session.allMovies.isEmpty) ||
+                (type == .series && session.allSeries.isEmpty) {
+                await session.reloadSection(type)
+            }
+        }
         .onChange(of: categories.map(\.categoryID)) { _ in selectFirstCategoryIfNeeded() }
     }
 
     private func selectFirstCategoryIfNeeded() {
         if let selectedCategory, categories.contains(where: { $0.categoryID == selectedCategory }) { return }
-        selectedCategory = categories.first?.categoryID
+        selectedCategory = type == .live ? categories.first?.categoryID : nil
     }
 
     private var header: some View {
@@ -4944,6 +4958,22 @@ private struct RebornCatalogView: View {
                 Color.black.ignoresSafeArea()
                 ScrollView {
                     LazyVStack(spacing: 0) {
+                        if type != .live {
+                            Button {
+                                selectedCategory = nil
+                                catalogFilter = .category
+                                showCategories = false
+                            } label: {
+                                HStack {
+                                    Text(type == .movies ? "Tutti i film" : "Tutte le serie")
+                                    Spacer()
+                                    if selectedCategory == nil { Image(systemName: "checkmark").foregroundStyle(rebornRed) }
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18).frame(minHeight: 52)
+                                .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
                         ForEach(categories) { c in
                             Button { selectedCategory = c.categoryID; catalogFilter = .category; showCategories = false } label: {
                                 HStack {

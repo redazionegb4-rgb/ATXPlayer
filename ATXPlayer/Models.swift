@@ -16,6 +16,17 @@ private extension KeyedDecodingContainer {
         return nil
     }
 
+    func flexibleCategoryIDs(forKey key: Key) -> [String] {
+        if let values = try? decode([String].self, forKey: key) { return values }
+        if let values = try? decode([Int].self, forKey: key) { return values.map { String($0) } }
+        if let raw = flexibleString(forKey: key) {
+            if let values = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) { return values }
+            if let values = try? JSONDecoder().decode([Int].self, from: Data(raw.utf8)) { return values.map { String($0) } }
+            return raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+        return []
+    }
+
     func flexibleDouble(forKey key: Key) -> Double? {
         if let value = try? decodeIfPresent(Double.self, forKey: key) { return value }
         if let value = try? decodeIfPresent(Int.self, forKey: key) { return Double(value) }
@@ -125,10 +136,25 @@ struct LiveStream: Codable, Identifiable, Hashable {
     }
 }
 
-struct VODStream: Codable, Identifiable, Hashable {
+protocol VODCatalogItem: Decodable, Identifiable where ID == Int {
+    var categoryID: String? { get }
+    var extraCategoryIDs: [String] { get set }
+}
+
+extension VODCatalogItem {
+    func matchesCategory(_ id: String?) -> Bool {
+        guard let id else { return true }
+        return categoryID == id || extraCategoryIDs.contains(id)
+    }
+}
+
+struct VODStream: Codable, VODCatalogItem, Hashable {
     let num: Int?, name: String, streamType: String?, streamID: Int, streamIcon: String?, rating: String?, rating5Based: Double?, added: String?, categoryID: String?, containerExtension: String?, plot: String?, cast: String?, director: String?, genre: String?, releaseDate: String?, duration: String?
+    var extraCategoryIDs: [String] = []
     var id: Int { streamID }
+    private enum AlternateKeys: String, CodingKey { case id, vodID = "vod_id" }
     enum CodingKeys: String, CodingKey {
+        case extraCategoryIDs = "category_ids"
         case num, name, rating, added, plot, cast, director, genre, duration
         case streamType = "stream_type", streamID = "stream_id", streamIcon = "stream_icon", rating5Based = "rating_5based", categoryID = "category_id", containerExtension = "container_extension", releaseDate = "release_date"
     }
@@ -138,12 +164,18 @@ struct VODStream: Codable, Identifiable, Hashable {
         num = c.flexibleInt(forKey: .num)
         name = c.flexibleString(forKey: .name) ?? "Film"
         streamType = c.flexibleString(forKey: .streamType)
-        streamID = c.flexibleInt(forKey: .streamID) ?? abs(name.hashValue)
+        let alternate = try decoder.container(keyedBy: AlternateKeys.self)
+        guard let identifier = c.flexibleInt(forKey: .streamID) ?? alternate.flexibleInt(forKey: .vodID) ?? alternate.flexibleInt(forKey: .id),
+              identifier > 0 else {
+            throw DecodingError.dataCorruptedError(forKey: .streamID, in: c, debugDescription: "ID del contenuto mancante.")
+        }
+        streamID = identifier
         streamIcon = c.flexibleString(forKey: .streamIcon)
         rating = c.flexibleString(forKey: .rating)
         rating5Based = c.flexibleDouble(forKey: .rating5Based)
         added = c.flexibleString(forKey: .added)
         categoryID = c.flexibleString(forKey: .categoryID)
+        extraCategoryIDs = c.flexibleCategoryIDs(forKey: .categoryID) + c.flexibleCategoryIDs(forKey: .extraCategoryIDs)
         containerExtension = c.flexibleString(forKey: .containerExtension)
         plot = c.flexibleString(forKey: .plot)
         cast = c.flexibleString(forKey: .cast)
@@ -154,10 +186,13 @@ struct VODStream: Codable, Identifiable, Hashable {
     }
 }
 
-struct SeriesItem: Codable, Identifiable, Hashable {
+struct SeriesItem: Codable, VODCatalogItem, Hashable {
     let num: Int?, name: String, seriesID: Int, cover: String?, plot: String?, cast: String?, director: String?, genre: String?, releaseDate: String?, rating: String?, categoryID: String?, added: String?, lastModified: String?
+    var extraCategoryIDs: [String] = []
     var id: Int { seriesID }
+    private enum AlternateKeys: String, CodingKey { case id, streamID = "stream_id" }
     enum CodingKeys: String, CodingKey {
+        case extraCategoryIDs = "category_ids"
         case num, name, cover, plot, cast, director, genre, rating
         case seriesID = "series_id", releaseDate = "releaseDate", categoryID = "category_id", added, lastModified = "last_modified"
     }
@@ -166,7 +201,12 @@ struct SeriesItem: Codable, Identifiable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         num = c.flexibleInt(forKey: .num)
         name = c.flexibleString(forKey: .name) ?? "Serie"
-        seriesID = c.flexibleInt(forKey: .seriesID) ?? abs(name.hashValue)
+        let alternate = try decoder.container(keyedBy: AlternateKeys.self)
+        guard let identifier = c.flexibleInt(forKey: .seriesID) ?? alternate.flexibleInt(forKey: .streamID) ?? alternate.flexibleInt(forKey: .id),
+              identifier > 0 else {
+            throw DecodingError.dataCorruptedError(forKey: .seriesID, in: c, debugDescription: "ID del contenuto mancante.")
+        }
+        seriesID = identifier
         cover = c.flexibleString(forKey: .cover)
         plot = c.flexibleString(forKey: .plot)
         cast = c.flexibleString(forKey: .cast)
@@ -175,6 +215,7 @@ struct SeriesItem: Codable, Identifiable, Hashable {
         releaseDate = c.flexibleString(forKey: .releaseDate)
         rating = c.flexibleString(forKey: .rating)
         categoryID = c.flexibleString(forKey: .categoryID)
+        extraCategoryIDs = c.flexibleCategoryIDs(forKey: .categoryID) + c.flexibleCategoryIDs(forKey: .extraCategoryIDs)
         added = c.flexibleString(forKey: .added)
         lastModified = c.flexibleString(forKey: .lastModified)
     }
@@ -210,10 +251,12 @@ struct VODDetails: Decodable {
 struct VODMovieData: Decodable {
     let name: String?, streamID: Int?, containerExtension: String?
     enum CodingKeys: String, CodingKey { case name; case streamID = "stream_id", containerExtension = "container_extension" }
+    private enum AlternateKeys: String, CodingKey { case id; case vodID = "vod_id" }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.flexibleString(forKey: .name)
-        streamID = c.flexibleInt(forKey: .streamID)
+        let alternate = try decoder.container(keyedBy: AlternateKeys.self)
+        streamID = c.flexibleInt(forKey: .streamID) ?? alternate.flexibleInt(forKey: .vodID) ?? alternate.flexibleInt(forKey: .id)
         containerExtension = c.flexibleString(forKey: .containerExtension)
     }
 }
@@ -280,7 +323,28 @@ struct SeriesInfoResponse: Decodable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         info = try? c.decodeIfPresent(SeriesDetails.self, forKey: .info)
-        episodes = (try? c.decodeIfPresent([String: [Episode]].self, forKey: .episodes)) ?? [:]
+        if let seasons = try? c.decode([String: [Episode]].self, forKey: .episodes) {
+            episodes = Self.validSeasons(seasons)
+        } else if let seasons = try? c.decode([[Episode]].self, forKey: .episodes) {
+            var grouped: [String: [Episode]] = [:]
+            for (index, season) in seasons.enumerated() {
+                for episode in season {
+                    grouped[String(episode.season ?? (index + 1)), default: []].append(episode)
+                }
+            }
+            episodes = Self.validSeasons(grouped)
+        } else if let flat = try? c.decode([Episode].self, forKey: .episodes) {
+            episodes = Self.validSeasons(Dictionary(grouping: flat) { String($0.season ?? 1) })
+        } else {
+            throw DecodingError.dataCorruptedError(forKey: .episodes, in: c, debugDescription: "Formato degli episodi non riconosciuto.")
+        }
+    }
+
+    private static func validSeasons(_ seasons: [String: [Episode]]) -> [String: [Episode]] {
+        seasons.mapValues { episodes in
+            var seen = Set<Int>()
+            return episodes.filter { $0.id > 0 && seen.insert($0.id).inserted }
+        }.filter { !$0.value.isEmpty }
     }
 }
 
@@ -323,12 +387,13 @@ struct Episode: Decodable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, title, season, info
         case episodeNum = "episode_num"
+        case streamID = "stream_id", episodeID = "episode_id"
         case containerExtension = "container_extension"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.flexibleInt(forKey: .id) ?? 0
+        id = c.flexibleInt(forKey: .id) ?? c.flexibleInt(forKey: .streamID) ?? c.flexibleInt(forKey: .episodeID) ?? 0
         episodeNum = c.flexibleInt(forKey: .episodeNum) ?? 0
         title = c.flexibleString(forKey: .title) ?? "Episodio \(episodeNum)"
         containerExtension = c.flexibleString(forKey: .containerExtension)

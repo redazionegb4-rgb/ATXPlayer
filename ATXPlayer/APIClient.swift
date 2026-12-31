@@ -56,11 +56,17 @@ actor APIClient {
     }
 
     func vodStreams(baseURL: String, username: String, password: String, categoryID: String? = nil) async throws -> [VODStream] {
-        try await request(baseURL: baseURL, username: username, password: password, action: "get_vod_streams", categoryID: categoryID)
+        let result: VODCatalogResponse<VODStream> = try await request(
+            baseURL: baseURL, username: username, password: password, action: "get_vod_streams", categoryID: categoryID
+        )
+        return result.items
     }
 
     func series(baseURL: String, username: String, password: String, categoryID: String? = nil) async throws -> [SeriesItem] {
-        try await request(baseURL: baseURL, username: username, password: password, action: "get_series", categoryID: categoryID)
+        let result: VODCatalogResponse<SeriesItem> = try await request(
+            baseURL: baseURL, username: username, password: password, action: "get_series", categoryID: categoryID
+        )
+        return result.items
     }
 
     func shortEPG(baseURL: String, username: String, password: String, streamID: Int, limit: Int = 12) async throws -> [EPGListing] {
@@ -96,6 +102,9 @@ actor APIClient {
         guard let url = components.url else { throw APIError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 25
+        if let action, ["get_vod_categories", "get_vod_streams", "get_vod_info", "get_series_categories", "get_series", "get_series_info"].contains(action) {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         let (data, response) = try await URLSession.shared.data(for: request)
         try validate(response)
         do { return try JSONDecoder().decode(T.self, from: data) }
@@ -104,6 +113,68 @@ actor APIClient {
 
     private func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else { throw APIError.serverUnavailable }
+    }
+}
+
+private struct VODCatalogResponse<Item: VODCatalogItem>: Decodable {
+    let items: [Item]
+
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { Int(stringValue) }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init(intValue: Int) { self.stringValue = String(intValue) }
+    }
+
+    init(from decoder: Decoder) throws {
+        let decoded = try Self.readItems(from: decoder, depth: 0)
+        var distinct: [Item] = []
+        var positions: [Int: Int] = [:]
+        for item in decoded {
+            if let position = positions[item.id] {
+                let memberships = distinct[position].extraCategoryIDs + item.extraCategoryIDs + [item.categoryID].compactMap { $0 }
+                distinct[position].extraCategoryIDs = Array(Set(memberships)).sorted()
+            } else {
+                positions[item.id] = distinct.count
+                distinct.append(item)
+            }
+        }
+        items = distinct
+    }
+
+    private static func readItems(from decoder: Decoder, depth: Int) throws -> [Item] {
+        if var array = try? decoder.unkeyedContainer() {
+            var entries: [Item] = []
+            let wasEmpty = array.isAtEnd
+            while !array.isAtEnd {
+                let element = try array.superDecoder()
+                if let entry = try? Item(from: element) { entries.append(entry) }
+            }
+            if wasEmpty || !entries.isEmpty { return entries }
+            throw APIError.invalidResponse
+        }
+        guard depth < 2 else { throw APIError.invalidResponse }
+        let object = try decoder.container(keyedBy: Key.self)
+        if (try? object.decode(Bool.self, forKey: Key(stringValue: "success"))) == false {
+            throw APIError.invalidResponse
+        }
+        let status = (try? object.decode(String.self, forKey: Key(stringValue: "status")))?.lowercased()
+        if status == "error" || status == "failed" || status == "status_error" {
+            throw APIError.invalidResponse
+        }
+        for name in ["data", "items", "results", "vod_streams", "movies", "series"] {
+            let key = Key(stringValue: name)
+            if object.contains(key) {
+                return try readItems(from: object.superDecoder(forKey: key), depth: depth + 1)
+            }
+        }
+        let keys = object.allKeys
+        if !keys.isEmpty && keys.allSatisfy({ $0.intValue != nil }) {
+            let entries = keys.sorted { ($0.intValue ?? 0) < ($1.intValue ?? 0) }
+                .compactMap { try? object.decode(Item.self, forKey: $0) }
+            if !entries.isEmpty { return entries }
+        }
+        throw APIError.invalidResponse
     }
 }
 

@@ -225,55 +225,72 @@ final class AppSession: ObservableObject {
     }
 
     func reloadPlaylist() async {
-        guard !baseURL.isEmpty else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
-        var loadedSections = 0
-
-        do { liveCategories = try await APIClient.shared.categories(baseURL: baseURL, username: username, password: password, type: .live); loadedSections += 1 } catch { }
-        do { movieCategories = try await APIClient.shared.categories(baseURL: baseURL, username: username, password: password, type: .movies); loadedSections += 1 } catch { }
-        do { seriesCategories = try await APIClient.shared.categories(baseURL: baseURL, username: username, password: password, type: .series); loadedSections += 1 } catch { }
-        do { allLive = try await APIClient.shared.liveStreams(baseURL: baseURL, username: username, password: password); loadedSections += 1 } catch { }
-        do { allMovies = try await APIClient.shared.vodStreams(baseURL: baseURL, username: username, password: password); loadedSections += 1 } catch { }
-        do { allSeries = try await APIClient.shared.series(baseURL: baseURL, username: username, password: password); loadedSections += 1 } catch { }
-
-        if loadedSections > 0 {
-            lastRefresh = Date()
-            savePlaylistCache()
-            errorMessage = nil
-        } else {
-            errorMessage = "Playlist non caricata. Tocca Aggiorna playlist e riprova."
-        }
+        await refreshCatalog([.live, .movies, .series])
     }
 
     func reloadSection(_ type: ContentType) async {
-        guard !baseURL.isEmpty else { return }
+        await refreshCatalog([type])
+    }
+
+    private func refreshCatalog(_ sections: [ContentType]) async {
+        guard !baseURL.isEmpty, !isRefreshing else { return }
+        let server = baseURL
+        let user = username
+        let secret = password
         isRefreshing = true
         errorMessage = nil
         defer { isRefreshing = false }
 
-        var loaded = false
-        switch type {
-        case .live:
-            do { liveCategories = try await APIClient.shared.categories(baseURL: baseURL, username: username, password: password, type: .live); loaded = true } catch { }
-            do { allLive = try await APIClient.shared.liveStreams(baseURL: baseURL, username: username, password: password); loaded = true } catch { }
-        case .movies:
-            do { movieCategories = try await APIClient.shared.categories(baseURL: baseURL, username: username, password: password, type: .movies); loaded = true } catch { }
-            do { allMovies = try await APIClient.shared.vodStreams(baseURL: baseURL, username: username, password: password); loaded = true } catch { }
-        case .series:
-            do { seriesCategories = try await APIClient.shared.categories(baseURL: baseURL, username: username, password: password, type: .series); loaded = true } catch { }
-            do { allSeries = try await APIClient.shared.series(baseURL: baseURL, username: username, password: password); loaded = true } catch { }
+        var updated = false
+        var unavailable: [String] = []
+        for section in sections {
+            let client = APIClient.shared
+            async let categoriesRequest = try? client.categories(
+                baseURL: server, username: user, password: secret, type: section
+            )
+            do {
+                switch section {
+                case .live:
+                    let channels = try await client.liveStreams(baseURL: server, username: user, password: secret)
+                    let categories = await categoriesRequest
+                    guard server == baseURL, user == username, secret == password else { return }
+                    allLive = channels
+                    if let categories { liveCategories = categories }
+                case .movies:
+                    let movies = try await client.vodStreams(baseURL: server, username: user, password: secret)
+                    let categories = await categoriesRequest
+                    guard server == baseURL, user == username, secret == password else { return }
+                    allMovies = movies
+                    if let categories { movieCategories = categories }
+                case .series:
+                    let series = try await client.series(baseURL: server, username: user, password: secret)
+                    let categories = await categoriesRequest
+                    guard server == baseURL, user == username, secret == password else { return }
+                    allSeries = series
+                    if let categories { seriesCategories = categories }
+                }
+                updated = true
+            } catch {
+                guard !Task.isCancelled, server == baseURL, user == username, secret == password else { return }
+                let name: String
+                switch section {
+                case .live: name = "Diretta"
+                case .movies: name = "Film"
+                case .series: name = "Serie TV"
+                }
+                unavailable.append(name)
+            }
         }
-
-        if loaded {
-            lastRefresh = Date()
+        if updated {
+            if unavailable.isEmpty { lastRefresh = Date() }
             savePlaylistCache()
-        } else {
-            errorMessage = "Impossibile aggiornare questa sezione. Riprova tra poco."
+        }
+        if !unavailable.isEmpty {
+            errorMessage = "Aggiornamento non riuscito per " + unavailable.joined(separator: " e ") + ". Riprova tra poco."
         }
     }
 
-    func refreshSafely() async { errorMessage = nil; await reloadPlaylist() }
+    func refreshSafely() async { await reloadPlaylist() }
 
     func signOut() {
         DownloadCenter.shared.switchAccount(to: nil)
@@ -526,8 +543,18 @@ final class AppSession: ObservableObject {
         let path: String
         switch type {
         case .live: path = "live/\(username)/\(password)/\(id).m3u8"
-        case .movies: path = "movie/\(username)/\(password)/\(id).\(ext ?? "mp4")"
-        case .series: path = "series/\(username)/\(password)/\(id).\(ext ?? "mp4")"
+        case .movies, .series:
+            guard id > 0 else { return nil }
+            let segmentCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))
+            guard let user = username.addingPercentEncoding(withAllowedCharacters: segmentCharacters),
+                  let secret = password.addingPercentEncoding(withAllowedCharacters: segmentCharacters)
+            else { return nil }
+            let format = ext?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))).lowercased()
+            let safeFormat = format.flatMap { value in
+                value.range(of: "^[a-z0-9]{1,10}$", options: .regularExpression) == nil ? nil : value
+            } ?? "mp4"
+            let directory = type == .movies ? "movie" : "series"
+            path = "\(directory)/\(user)/\(secret)/\(id).\(safeFormat)"
         }
         return URL(string: "\(baseURL)/\(path)")
     }
